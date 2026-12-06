@@ -1,10 +1,10 @@
 import json
+import math
 import os
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
-from scipy.stats import poisson
 import xgboost as xgb
 
 
@@ -52,12 +52,17 @@ class MatchPredictor:
         self.modelo.load_model(str(ruta_modelo))
 
         with open(ruta_features, "r", encoding="utf-8") as f:
-            self.model_features = json.load(f)
+            self.model_features: list[str] = json.load(f)
 
-        self.df_historico = self._cargar_csv("epl_features_poisson.csv")
+        self.df_historico = self._cargar_csv("epl_features_poisson.csv", parse_dates=["MatchDate"])
+        if not self.df_historico.empty and "MatchDate" in self.df_historico.columns:
+            self.df_historico = self.df_historico.sort_values("MatchDate").reset_index(drop=True)
+
         self.df_palmares = self._cargar_csv("palmares_por_temporada.csv")
+        if not self.df_palmares.empty and "Season" in self.df_palmares.columns:
+            self.df_palmares = self.df_palmares.sort_values("Season").reset_index(drop=True)
 
-    def _cargar_csv(self, nombre_archivo: str) -> pd.DataFrame:
+    def _cargar_csv(self, nombre_archivo: str, parse_dates: list[str] | None = None) -> pd.DataFrame:
         posibles_rutas = [
             self.base_dir / nombre_archivo,
             self.base_dir.parent / nombre_archivo,
@@ -66,7 +71,7 @@ class MatchPredictor:
         ]
         for ruta in posibles_rutas:
             if ruta.exists():
-                return pd.read_csv(ruta)
+                return pd.read_csv(ruta, parse_dates=parse_dates)
         return pd.DataFrame()
 
     def _normalizar_equipo(self, team_obj: dict) -> str:
@@ -79,11 +84,54 @@ class MatchPredictor:
         return nombre.replace(" FC", "").replace(" AFC", "").strip()
 
     def get_teams(self) -> list[str]:
+        equipos = set(MAPEO_EQUIPOS_API.values())
         if not self.df_historico.empty and "HomeTeam" in self.df_historico.columns:
-            equipos = sorted(self.df_historico["HomeTeam"].dropna().unique().tolist())
-            if equipos:
-                return equipos
-        return sorted(MAPEO_EQUIPOS_API.values())
+            equipos.update(self.df_historico["HomeTeam"].dropna().unique().tolist())
+            equipos.update(self.df_historico["AwayTeam"].dropna().unique().tolist())
+        return sorted(equipos)
+
+    @staticmethod
+    def _calcular_1x2_poisson(lambda_home: float, lambda_away: float) -> tuple[float, float, float]:
+        p_h = np.array([math.exp(-lambda_home) * (lambda_home ** i) / math.factorial(i) for i in range(11)])
+        p_a = np.array([math.exp(-lambda_away) * (lambda_away ** j) / math.factorial(j) for j in range(11)])
+        matriz = np.outer(p_h, p_a)
+        matriz /= matriz.sum()
+
+        prob_home = float(np.tril(matriz, k=-1).sum())
+        prob_draw = float(np.trace(matriz))
+        prob_away = float(np.triu(matriz, k=1).sum())
+        return prob_home, prob_draw, prob_away
+
+    def _obtener_palmares_equipo(self, equipo: str) -> tuple[int, int, int]:
+        if self.df_palmares.empty:
+            return 0, 0, 0
+        filas = self.df_palmares[self.df_palmares["Team"] == equipo]
+        if filas.empty:
+            return 0, 0, 0
+        ult = filas.iloc[-1]
+        return (
+            int(ult.get("CumTitulos", 0)),
+            int(ult.get("CumTop4s", 0)),
+            int(ult.get("CumTemporadas", 0)),
+        )
+
+    def _obtener_cluster_y_tiros_historicos(self, equipo: str) -> tuple[int, float, float]:
+        """Obtiene el último clúster K-Means (0 por defecto si es recién ascendido) y tiros a puerta."""
+        if self.df_historico.empty:
+            return 0, 4.5, 4.0
+
+        h_rows = self.df_historico[self.df_historico["HomeTeam"] == equipo]
+        a_rows = self.df_historico[self.df_historico["AwayTeam"] == equipo]
+
+        cluster = 0
+        if not h_rows.empty:
+            cluster = int(h_rows.iloc[-1]["homePrevCluster"])
+        elif not a_rows.empty:
+            cluster = int(a_rows.iloc[-1]["awayPrevCluster"])
+
+        home_shots_t = float(h_rows.iloc[-1]["HomeRollShotsT"]) if not h_rows.empty else 4.5
+        away_shots_t = float(a_rows.iloc[-1]["AwayRollShotsT"]) if not a_rows.empty else 4.0
+        return cluster, home_shots_t, away_shots_t
 
     def _obtener_datos_api(self, api_key: str) -> dict:
         headers = {"X-Auth-Token": api_key}
@@ -128,13 +176,12 @@ class MatchPredictor:
             "gc": float(np.mean([x[2] for x in ultimos])),
         }
 
-    def _poisson_desde_api(self, home_team: str, away_team: str, datos_api: dict) -> dict:
+    def _metricas_desde_api(self, home_team: str, away_team: str, datos_api: dict) -> dict:
         total_table = {
             self._normalizar_equipo(r["team"]): r
             for r in datos_api["total"]
         }
 
-        # Calcular rendimiento HOME y AWAY directamente desde los partidos jugados
         home_stats = {}
         away_stats = {}
         total_goles_h = 0
@@ -172,8 +219,8 @@ class MatchPredictor:
                 f"'{home_team}' o '{away_team}' no está en la Premier League actual ({disponibles})."
             )
 
-        media_goles_local = max(total_goles_h / max(total_partidos, 1), 1.15)
-        media_goles_visita = max(total_goles_a / max(total_partidos, 1), 0.95)
+        league_home_g = max(total_goles_h / max(total_partidos, 1), 1.15)
+        league_away_g = max(total_goles_a / max(total_partidos, 1), 0.95)
 
         h_row = home_stats.get(home_team) or {
             "pj": max(total_table[home_team]["playedGames"], 1),
@@ -189,108 +236,94 @@ class MatchPredictor:
         pj_h = max(h_row["pj"], 1)
         pj_a = max(a_row["pj"], 1)
 
-        att_home = (h_row["gf"] / pj_h) / media_goles_local
-        def_home = (h_row["ga"] / pj_h) / media_goles_visita
+        # Promedios brutos de goles por partido (misma escala que epl_features_poisson.csv)
+        h_att_avg = h_row["gf"] / pj_h
+        h_def_avg = h_row["ga"] / pj_h
+        a_att_avg = a_row["gf"] / pj_a
+        a_def_avg = a_row["ga"] / pj_a
 
-        att_away = (a_row["gf"] / pj_a) / media_goles_visita
-        def_away = (a_row["ga"] / pj_a) / media_goles_local
+        lambda_home = max(0.05, (h_att_avg * a_def_avg) / league_home_g)
+        lambda_away = max(0.05, (a_att_avg * h_def_avg) / league_away_g)
+        prob_home, prob_draw, prob_away = self._calcular_1x2_poisson(lambda_home, lambda_away)
 
-        lambda_home = float(att_home * def_away * media_goles_local)
-        lambda_away = float(att_away * def_home * media_goles_visita)
-
-        probs_h = [poisson.pmf(i, lambda_home) for i in range(8)]
-        probs_a = [poisson.pmf(j, lambda_away) for j in range(8)]
-        matriz = np.outer(probs_h, probs_a)
-
-        prob_home = float(np.sum(np.tril(matriz, -1)))
-        prob_draw = float(np.sum(np.diag(matriz)))
-        prob_away = float(np.sum(np.triu(matriz, 1)))
-
-        ppg_home_total = (
-            total_table[home_team]["points"] / max(total_table[home_team]["playedGames"], 1)
-            if home_team in total_table
-            else 1.4
-        )
-        ppg_away_total = (
-            total_table[away_team]["points"] / max(total_table[away_team]["playedGames"], 1)
-            if away_team in total_table
-            else 1.2
-        )
+        racha_h = self._racha_reciente_api(datos_api["matches"], home_team)
+        racha_a = self._racha_reciente_api(datos_api["matches"], away_team)
+        h_cluster, h_shots_t, _ = self._obtener_cluster_y_tiros_historicos(home_team)
+        a_cluster, _, a_shots_t = self._obtener_cluster_y_tiros_historicos(away_team)
 
         return {
-            "lambda_home": lambda_home,
-            "lambda_away": lambda_away,
-            "att_home": att_home,
-            "def_home": def_home,
-            "att_away": att_away,
-            "def_away": def_away,
-            "prob_home": prob_home,
-            "prob_draw": prob_draw,
-            "prob_away": prob_away,
-            "ppg_home": ppg_home_total,
-            "ppg_away": ppg_away_total,
+            "homePrevCluster": h_cluster,
+            "awayPrevCluster": a_cluster,
+            "HomeRollPoints": racha_h["pts"],
+            "HomeRollGoalsFor": racha_h["gf"],
+            "HomeRollGoalsAgainst": racha_h["gc"],
+            "HomeRollShotsT": h_shots_t,
+            "AwayRollPoints": racha_a["pts"],
+            "AwayRollGoalsFor": racha_a["gf"],
+            "AwayRollGoalsAgainst": racha_a["gc"],
+            "AwayRollShotsT": a_shots_t,
+            "LeagueAvgHomeG": float(league_home_g),
+            "LeagueAvgAwayG": float(league_away_g),
+            "HomeAttackAvg": float(h_att_avg),
+            "HomeDefenseAvg": float(h_def_avg),
+            "AwayAttackAvg": float(a_att_avg),
+            "AwayDefenseAvg": float(a_def_avg),
+            "lambdaHome": float(lambda_home),
+            "lambdaAway": float(lambda_away),
+            "ProbPoissonHome": prob_home,
+            "ProbPoissonDraw": prob_draw,
+            "ProbPoissonAway": prob_away,
         }
 
-    def _poisson_desde_csv(self, home_team: str, away_team: str) -> tuple[dict, dict]:
+    def _metricas_desde_csv(self, home_team: str, away_team: str) -> dict:
         if self.df_historico.empty:
             raise FileNotFoundError("No se encontró epl_features_poisson.csv y no se proporcionó API Key.")
 
-        ult_h = self.df_historico[self.df_historico["HomeTeam"] == home_team].tail(1)
-        ult_a = self.df_historico[self.df_historico["AwayTeam"] == away_team].tail(1)
+        ult_h = self.df_historico[self.df_historico["HomeTeam"] == home_team]
+        ult_a = self.df_historico[self.df_historico["AwayTeam"] == away_team]
 
         if ult_h.empty or ult_a.empty:
             raise ValueError(f"No hay registros suficientes en el CSV para {home_team} o {away_team}.")
 
-        row_h = ult_h.iloc[0].to_dict()
-        row_a = ult_a.iloc[0].to_dict()
+        row_h = ult_h.iloc[-1]
+        row_a = ult_a.iloc[-1]
+        row_global = self.df_historico.iloc[-1]
 
-        combinada = {}
-        for col in self.model_features:
-            col_lower = col.lower()
-            if "away" in col_lower or col_lower.startswith("a_"):
-                combinada[col] = float(row_a.get(col, 0.0))
-            else:
-                combinada[col] = float(row_h.get(col, 0.0))
+        league_home_g = float(row_global["LeagueAvgHomeG"])
+        league_away_g = float(row_global["LeagueAvgAwayG"])
 
-        media_h = float(self.df_historico["FullTimeHomeGoals"].mean()) if "FullTimeHomeGoals" in self.df_historico.columns else 1.50
-        media_a = float(self.df_historico["FullTimeAwayGoals"].mean()) if "FullTimeAwayGoals" in self.df_historico.columns else 1.20
+        h_att_avg = float(row_h["HomeAttackAvg"])
+        h_def_avg = float(row_h["HomeDefenseAvg"])
+        a_att_avg = float(row_a["AwayAttackAvg"])
+        a_def_avg = float(row_a["AwayDefenseAvg"])
 
-        lh = combinada.get("lambda_home", combinada.get("home_lambda", 1.45))
-        la = combinada.get("lambda_away", combinada.get("away_lambda", 1.15))
+        lambda_home = max(0.05, (h_att_avg * a_def_avg) / league_home_g)
+        lambda_away = max(0.05, (a_att_avg * h_def_avg) / league_away_g)
+        prob_home, prob_draw, prob_away = self._calcular_1x2_poisson(lambda_home, lambda_away)
 
-        if lh > 3.2 and media_h > 0:
-            lh = lh / media_h
-        if la > 3.2 and media_a > 0:
-            la = la / media_a
-
-        probs_h = [poisson.pmf(i, lh) for i in range(8)]
-        probs_a = [poisson.pmf(j, la) for j in range(8)]
-        matriz = np.outer(probs_h, probs_a)
-
-        stats = {
-            "lambda_home": float(lh),
-            "lambda_away": float(la),
-            "prob_home": float(np.sum(np.tril(matriz, -1))),
-            "prob_draw": float(np.sum(np.diag(matriz))),
-            "prob_away": float(np.sum(np.triu(matriz, 1))),
-            "ppg_home": float(row_h.get("home_ppg", row_h.get("HomePointsAvg", 1.4))),
-            "ppg_away": float(row_a.get("away_ppg", row_a.get("AwayPointsAvg", 1.2))),
+        return {
+            "homePrevCluster": int(row_h["homePrevCluster"]),
+            "awayPrevCluster": int(row_a["awayPrevCluster"]),
+            "HomeRollPoints": float(row_h["HomeRollPoints"]),
+            "HomeRollGoalsFor": float(row_h["HomeRollGoalsFor"]),
+            "HomeRollGoalsAgainst": float(row_h["HomeRollGoalsAgainst"]),
+            "HomeRollShotsT": float(row_h["HomeRollShotsT"]),
+            "AwayRollPoints": float(row_a["AwayRollPoints"]),
+            "AwayRollGoalsFor": float(row_a["AwayRollGoalsFor"]),
+            "AwayRollGoalsAgainst": float(row_a["AwayRollGoalsAgainst"]),
+            "AwayRollShotsT": float(row_a["AwayRollShotsT"]),
+            "LeagueAvgHomeG": league_home_g,
+            "LeagueAvgAwayG": league_away_g,
+            "HomeAttackAvg": h_att_avg,
+            "HomeDefenseAvg": h_def_avg,
+            "AwayAttackAvg": a_att_avg,
+            "AwayDefenseAvg": a_def_avg,
+            "lambdaHome": float(lambda_home),
+            "lambdaAway": float(lambda_away),
+            "ProbPoissonHome": prob_home,
+            "ProbPoissonDraw": prob_draw,
+            "ProbPoissonAway": prob_away,
         }
-        return stats, combinada
-
-    def _determinar_favorito_underdog(self, home_team: str, away_team: str, stats: dict) -> tuple[str, str]:
-        if not self.df_palmares.empty:
-            col_equipo = next((c for c in self.df_palmares.columns if "team" in c.lower() or "equipo" in c.lower()), None)
-            col_score = next((c for c in self.df_palmares.columns if "score" in c.lower() or "titulo" in c.lower() or "pts" in c.lower()), None)
-            if col_equipo and col_score:
-                s_h = self.df_palmares[self.df_palmares[col_equipo] == home_team][col_score].max()
-                s_a = self.df_palmares[self.df_palmares[col_equipo] == away_team][col_score].max()
-                if pd.notna(s_h) and pd.notna(s_a) and s_h != s_a:
-                    return (home_team, away_team) if s_h > s_a else (away_team, home_team)
-
-        if stats["prob_home"] >= stats["prob_away"]:
-            return home_team, away_team
-        return away_team, home_team
 
     def predict(
         self,
@@ -302,73 +335,80 @@ class MatchPredictor:
         umbral = threshold if threshold is not None else self.default_threshold
         token = (api_key or "").strip() or os.getenv("FOOTBALL_DATA_API_KEY", "").strip()
 
-        base_features = {}
-        if not self.df_historico.empty:
-            try:
-                _, base_features = self._poisson_desde_csv(home_team, away_team)
-            except ValueError:
-                base_features = {}
-
         if token:
             datos_api = self._obtener_datos_api(token)
-            stats = self._poisson_desde_api(home_team, away_team, datos_api)
-            racha_h = self._racha_reciente_api(datos_api["matches"], home_team)
-            racha_a = self._racha_reciente_api(datos_api["matches"], away_team)
+            base = self._metricas_desde_api(home_team, away_team, datos_api)
             fuente = "API football-data.org (en vivo)"
-
-            actualizaciones = {
-                "lambda_home": stats["lambda_home"],
-                "lambda_away": stats["lambda_away"],
-                "home_lambda": stats["lambda_home"],
-                "away_lambda": stats["lambda_away"],
-                "prob_home": stats["prob_home"],
-                "prob_draw": stats["prob_draw"],
-                "prob_away": stats["prob_away"],
-                "poisson_prob_home": stats["prob_home"],
-                "poisson_prob_draw": stats["prob_draw"],
-                "poisson_prob_away": stats["prob_away"],
-                "att_home": stats["att_home"],
-                "def_home": stats["def_home"],
-                "att_away": stats["att_away"],
-                "def_away": stats["def_away"],
-                "home_att_strength": stats["att_home"],
-                "home_def_strength": stats["def_home"],
-                "away_att_strength": stats["att_away"],
-                "away_def_strength": stats["def_away"],
-                "home_pts_last5": racha_h["pts"],
-                "away_pts_last5": racha_a["pts"],
-                "home_gf_last5": racha_h["gf"],
-                "away_gf_last5": racha_a["gf"],
-                "home_ga_last5": racha_h["gc"],
-                "away_ga_last5": racha_a["gc"],
-                "diff_lambda": stats["lambda_home"] - stats["lambda_away"],
-            }
-            for k, v in actualizaciones.items():
-                if k in base_features:
-                    base_features[k] = float(v)
         else:
-            stats, base_features = self._poisson_desde_csv(home_team, away_team)
+            base = self._metricas_desde_csv(home_team, away_team)
             fuente = "Dataset local (epl_features_poisson.csv)"
 
-        vector_final = {col: float(base_features.get(col, 0.0)) for col in self.model_features}
-        X_pred = pd.DataFrame([vector_final])[self.model_features]
+        # Historial acumulado de palmarés para ambos equipos
+        h_tit, h_top4, h_seas = self._obtener_palmares_equipo(home_team)
+        a_tit, a_top4, a_seas = self._obtener_palmares_equipo(away_team)
 
+        diff_tit = h_tit - a_tit
+        diff_top4 = h_top4 - a_top4
+        diff_seas = h_seas - a_seas
+        delta_lambda = base["lambdaHome"] - base["lambdaAway"]
+
+        # Identificación consistente de Underdog y Favorito
+        h_cluster = base["homePrevCluster"]
+        a_cluster = base["awayPrevCluster"]
+
+        if h_cluster != a_cluster:
+            is_underdog_home = 1 if h_cluster < a_cluster else 0
+        elif diff_top4 != 0:
+            is_underdog_home = 1 if diff_top4 < 0 else 0
+        else:
+            is_underdog_home = 1 if base["ProbPoissonHome"] < base["ProbPoissonAway"] else 0
+
+        if is_underdog_home == 1:
+            underdog_team, favorite_team = home_team, away_team
+            prob_underdog = base["ProbPoissonHome"]
+            lambda_ud_diff = base["lambdaHome"] - base["lambdaAway"]
+            roll_pts_ud_diff = base["HomeRollPoints"] - base["AwayRollPoints"]
+        else:
+            underdog_team, favorite_team = away_team, home_team
+            prob_underdog = base["ProbPoissonAway"]
+            lambda_ud_diff = base["lambdaAway"] - base["lambdaHome"]
+            roll_pts_ud_diff = base["AwayRollPoints"] - base["HomeRollPoints"]
+
+        features_dict = {
+            **base,
+            "homeCumTitles": h_tit,
+            "homeCumTop4s": h_top4,
+            "homeCumSeasons": h_seas,
+            "awayCumTitles": a_tit,
+            "awayCumTop4s": a_top4,
+            "awayCumSeasons": a_seas,
+            "diffCumTitles": diff_tit,
+            "diffCumTop4s": diff_top4,
+            "diffCumSeasons": diff_seas,
+            "deltaLambda": float(delta_lambda),
+            "isUnderdogHome": int(is_underdog_home),
+            "probUnderdog": float(prob_underdog),
+            "lambdaUnderdogDiff": float(lambda_ud_diff),
+            "rollPointsUnderdogDiff": float(roll_pts_ud_diff),
+        }
+
+        vector_final = {col: features_dict[col] for col in self.model_features}
+        X_pred = pd.DataFrame([vector_final])[self.model_features]
         upset_prob = float(self.modelo.predict_proba(X_pred)[0][1])
-        favorito, underdog = self._determinar_favorito_underdog(home_team, away_team, stats)
 
         return {
             "home_team": home_team,
             "away_team": away_team,
-            "favorite_team": favorito,
-            "underdog_team": underdog,
+            "favorite_team": favorite_team,
+            "underdog_team": underdog_team,
             "upset_prob": upset_prob,
             "threshold": float(umbral),
             "is_upset_alert": bool(upset_prob >= umbral),
-            "lambda_home": stats["lambda_home"],
-            "lambda_away": stats["lambda_away"],
-            "prob_home": stats["prob_home"],
-            "prob_draw": stats["prob_draw"],
-            "prob_away": stats["prob_away"],
+            "lambda_home": base["lambdaHome"],
+            "lambda_away": base["lambdaAway"],
+            "prob_home": base["ProbPoissonHome"],
+            "prob_draw": base["ProbPoissonDraw"],
+            "prob_away": base["ProbPoissonAway"],
             "features": vector_final,
             "data_source": fuente,
         }

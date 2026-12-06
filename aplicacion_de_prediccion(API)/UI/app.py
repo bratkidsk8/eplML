@@ -40,7 +40,7 @@ def ejecutar_prediccion(
     except Exception as e:
         raise gr.Error(f"Error al predecir: {e}")
 
-    alerta = "🚨 ALERTA DE BATACAZO" if res["is_upset_alert"] else "✅ PARTIDO NORMAL (SIN ALERTA)"
+    alerta = "ALERTA DE BATACAZO" if res["is_upset_alert"] else "PARTIDO NORMAL, sin sorpresa"
     fuente = res.get("data_source", "API football-data.org" if usar_api else "Dataset local")
 
     resumen = f"""
@@ -63,7 +63,7 @@ def ejecutar_prediccion(
 
 
 with gr.Blocks(title="EPL Surprise Predictor") as demo:
-    gr.Markdown("# ⚽ EPL Surprise Predictor — Análisis de Batacazos")
+    gr.Markdown("# EPL Surprise Predictor — Análisis de Sorpresas")
 
     with gr.Row():
         tb_token = gr.Textbox(
